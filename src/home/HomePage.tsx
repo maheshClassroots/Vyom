@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ASSET } from '../room/css';
 import { useVyom, VyomAnchor } from '../vyom';
 import { nextFrame, sleep, triggerWhenIdle, waitFor, waitWhileBusy } from '../vyom/sequencing';
@@ -29,6 +29,56 @@ const ARRIVE_MS = 400;
 
 /** How long a walk takes — the scroll hook is muted for this long after a move goes out. */
 const WALK_MS = 1000;
+
+/** His size in the chat and in the hero: the artboard's `scale`, a percentage. */
+const CHAT_SCALE = 35;
+const FULL_SCALE = 100;
+/** How long the size change takes when he goes back to the hero. */
+const SCALE_MS = WALK_MS;
+
+/**
+ * Into the chat he glides and shrinks with the page, not after it: the same
+ * length and curve as the thread sliding in (`.home__thread` in home.css,
+ * 0.1s delay + 0.5s, `cubic-bezier(0.4, 0, 0.2, 1)`), started on the same
+ * frame, so he lands on his seat as the thread comes to rest.
+ */
+const ENTER_MS = 600;
+const ENTER_EASE = cubicBezier(0.4, 0, 0.2, 1);
+
+/** A CSS `cubic-bezier()` timing function, as progress → eased progress. */
+function cubicBezier(x1: number, y1: number, x2: number, y2: number) {
+  const at = (a: number, b: number, t: number) => 3 * a * t * (1 - t) ** 2 + 3 * b * t * t * (1 - t) + t ** 3;
+  return (x: number) => {
+    if (x <= 0 || x >= 1) return Math.min(1, Math.max(0, x));
+    // Solve for the curve parameter whose x is the given progress.
+    let lo = 0;
+    let hi = 1;
+    let t = x;
+    for (let i = 0; i < 24; i += 1) {
+      if (at(x1, x2, t) < x) lo = t;
+      else hi = t;
+      t = (lo + hi) / 2;
+    }
+    return at(y1, y2, t);
+  };
+}
+
+const smoothstep = (k: number) => k * k * (3 - 2 * k);
+
+/**
+ * Runs `step` with eased progress 0 → 1 over `ms`, and returns a cancel. A
+ * timer rather than a frame loop, so a tab that is not being painted still
+ * finishes it.
+ */
+function tween(ms: number, ease: (k: number) => number, step: (e: number) => void) {
+  const t0 = performance.now();
+  const id = window.setInterval(() => {
+    const k = Math.min(1, (performance.now() - t0) / ms);
+    step(ease(k));
+    if (k >= 1) window.clearInterval(id);
+  }, 16);
+  return () => window.clearInterval(id);
+}
 
 /**
  * The page's own motion has to land before a seat can be measured.
@@ -85,8 +135,8 @@ interface HomePageProps {
  * Vyom is not drawn here: he lives on the app-wide stage, and this page only
  * marks where he should stand with a slot anchor — in the hero, or, with the
  * chat open, beside his newest line, which he walks down to as the thread
- * grows. He is small in the chat and full-size in the hero, by the artboard's
- * own scale triggers.
+ * grows. He is small in the chat (`scale` 35) and full-size in the hero
+ * (`scale` 100), eased between the two.
  *
  * The rail is the design's navigation: Goals and Chapters open the hosted
  * design pages; Practice opens the placeholder, since the design's page is
@@ -114,7 +164,7 @@ export function HomePage({
   const thread = useRef<HTMLDivElement>(null);
 
   /* ------------------------------------------------- Vyom follows the chat */
-  const { viewModelInstance, binder, requestSlotSync, measureSlot } = useVyom();
+  const { viewModelInstance, binder, requestSlotSync, measureSlot, manualSlots, setSlotManual } = useVyom();
   const vmi = useRef(viewModelInstance);
   vmi.current = viewModelInstance;
   const bind = useRef(binder);
@@ -132,9 +182,49 @@ export function HomePage({
   // the bottom as a line lands, and a parked-position write from that scroll
   // would snap him mid-walk. Only the walk moves him between lines.
   const walkingUntil = useRef(0);
-  // The scale-down that follows the opening walk, pending until he arrives.
-  const entryScale = useRef(0);
-  useEffect(() => () => window.clearTimeout(entryScale.current), []);
+  /*
+   * The chat opening: where he stood in the hero, read before anything moves.
+   *
+   * The `learn` anchor leaves the hero for the thread as the chat mounts, and
+   * the next slot sync would carry his parked position straight to it — a
+   * jump, before the glide could start from where he was. So, in the same
+   * commit and ahead of that sync, his position is taken and the slot held
+   * (manual) until the glide has landed.
+   */
+  const enterFrom = useRef<{ x: number; y: number } | null>(null);
+  const heldLearn = useRef(false);
+  const releaseLearn = useCallback(() => {
+    if (!heldLearn.current) return;
+    heldLearn.current = false;
+    setSlotManual('learn', false);
+  }, [setSlotManual]);
+  useLayoutEffect(() => {
+    if (!convo || applied.current !== 'hero') return;
+    const x = bind.current?.getNumber('refPosX');
+    const y = bind.current?.getNumber('refPosY');
+    enterFrom.current = x != null && y != null ? { x, y } : null;
+    if (!manualSlots.learn) {
+      heldLearn.current = true;
+      setSlotManual('learn', true);
+    }
+    // Only the opening is caught here; later changes go through the effect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convo]);
+  useEffect(() => releaseLearn, [releaseLearn]);
+
+  // The running size ramp, so a new one (or leaving the page) stops it.
+  const stopScale = useRef(() => {});
+  useEffect(() => () => stopScale.current(), []);
+  /** Eases his `scale` to a size. */
+  const rampScale = useCallback((to: number, ms = SCALE_MS, ease = smoothstep) => {
+    stopScale.current();
+    const from = vmi.current?.number('scale')?.value ?? FULL_SCALE;
+    if (from === to) return;
+    stopScale.current = tween(ms, ease, (e) => {
+      const n = vmi.current?.number('scale');
+      if (n) n.value = from + (to - from) * e;
+    });
+  }, []);
 
   useEffect(() => {
     const from = applied.current;
@@ -158,21 +248,67 @@ export function HomePage({
     // measured once that element has come to rest.
     const atRest = (el: HTMLElement | null) =>
       waitFor(() => !el || getComputedStyle(el).transform === 'none', stillAlive, SLIDE_MAX_MS);
+    /**
+     * Where the `learn` seat will be once the thread has stopped sliding: its
+     * anchor now, less the thread's own transform, which is still at its
+     * starting offset on the first frame.
+     */
+    const restingSeat = () => {
+      const seat = measureSlot('learn');
+      const el = thread.current;
+      if (!seat || !el) return seat;
+      const t = getComputedStyle(el).transform;
+      const m = t && t !== 'none' ? new DOMMatrixReadOnly(t) : null;
+      return m ? { x: seat.x - m.m41, y: seat.y - m.m42 } : seat;
+    };
+    let stopGlide = () => {};
+    let glided = false;
     walkingUntil.current = Infinity;
     void (async () => {
       if (from === 'hero') {
-        // Into the chat: once the thread has slid in, he walks to his seat
-        // at full size, and shrinks on arrival. The scale-down is its own
-        // timer, so a line landing mid-walk cannot cancel it.
-        if (!(await seatThenMove(() => atRest(thread.current)))) return;
-        window.clearTimeout(entryScale.current);
-        entryScale.current = window.setTimeout(() => void fire('scaleSmall'), WALK_MS);
+        // Into the chat, on the frame the thread starts to slide in: he
+        // glides to where his seat will be once it has come to rest, and
+        // shrinks to the chat size on the way, both on the thread's own
+        // curve, so he and the page land together. The glide writes his
+        // parked position directly (as the scroll hook does) rather than
+        // walking, since a walk cannot be timed to the page.
+        await nextFrame();
+        if (!alive) return;
+        const seat = restingSeat();
+        // Where he stood before the chat mounted; failing that (a re-run
+        // mid-glide), wherever he is now.
+        const from = enterFrom.current ?? { x: bind.current?.getNumber('refPosX'), y: bind.current?.getNumber('refPosY') };
+        enterFrom.current = null;
+        if (seat && from.x != null && from.y != null) {
+          const fx = from.x;
+          const fy = from.y;
+          rampScale(CHAT_SCALE, ENTER_MS, ENTER_EASE);
+          stopGlide = tween(ENTER_MS, ENTER_EASE, (e) => {
+            const rx = vmi.current?.number('refPosX');
+            const ry = vmi.current?.number('refPosY');
+            if (rx) rx.value = fx + (seat.x - fx) * e;
+            if (ry) ry.value = fy + (seat.y - fy) * e;
+          });
+          walkingUntil.current = performance.now() + ENTER_MS;
+          // The slot numbers catch up once the thread is still, so the next
+          // walk starts from the seat he is standing on.
+          await Promise.all([atRest(thread.current), sleep(ENTER_MS)]);
+          if (!alive) return;
+          releaseLearn();
+          requestSlotSync();
+          glided = true;
+        } else {
+          // No seat or position to glide from yet: the walk, after the slide.
+          releaseLearn();
+          rampScale(CHAT_SCALE);
+          if (!(await seatThenMove(() => atRest(thread.current)))) return;
+        }
       } else if (owner === 'hero') {
-        // Home: full size first, then the walk. Unlike the scale-down, the
-        // scale-up raises the busy flag and drops it, so it is waited out —
-        // sent together, the move is lost — and the hero has slid back into
-        // place by the time it has.
-        window.clearTimeout(entryScale.current);
+        // Home: full size first, then the walk. The scale-up trigger raises
+        // the busy flag and drops it, so it is waited out — sent together,
+        // the move is lost — and the hero has slid back into place by the
+        // time it has.
+        rampScale(FULL_SCALE);
         await fire('scaleFull');
         await waitWhileBusy(isBusy, stillAlive);
         if (!alive) return;
@@ -181,21 +317,24 @@ export function HomePage({
         return;
       }
       applied.current = owner;
-      walkingUntil.current = performance.now() + WALK_MS;
+      // A glide has already landed by now; a walk is still under way.
+      walkingUntil.current = performance.now() + (glided ? 0 : WALK_MS);
       // His line's text follows him in: it shows once he has had time to
       // reach the seat beside it.
       const id = owner.startsWith('m') ? Number(owner.slice(1)) : 0;
       if (id) {
-        await sleep(from === 'hero' ? ARRIVE_FROM_HERO_MS : ARRIVE_MS);
+        await sleep(glided ? 0 : from === 'hero' ? ARRIVE_FROM_HERO_MS : ARRIVE_MS);
         if (!alive) return;
         setRevealed((r) => Math.max(r, id));
       }
     })();
     return () => {
       alive = false;
+      stopGlide();
+      releaseLearn();
       walkingUntil.current = 0;
     };
-  }, [owner, requestSlotSync]);
+  }, [owner, requestSlotSync, measureSlot, rampScale, releaseLearn]);
 
   /**
    * The thread scrolled: his seat moved under him. He is hooked to it through
@@ -219,7 +358,10 @@ export function HomePage({
   const openLesson = (id: string) => {
     // Back to full size before the walk to the centre — the lesson's own
     // sequence waits for the artboard to be free before it sends him.
-    if (owner !== 'hero') void triggerWhenIdle(() => vmi.current, 'scaleFull');
+    if (owner !== 'hero') {
+      rampScale(FULL_SCALE);
+      void triggerWhenIdle(() => vmi.current, 'scaleFull');
+    }
     onOpenLesson(id);
   };
 
